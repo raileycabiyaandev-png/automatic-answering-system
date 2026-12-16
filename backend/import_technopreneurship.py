@@ -395,10 +395,19 @@ def find_subject_id(conn: sqlite3.Connection, create: bool):
         return None
 
     # An empty source_url keeps the older importers away from it.
-    cursor = conn.execute(
-        "INSERT INTO subjects(name, source_url) VALUES (?, ?)",
-        (SUBJECT_NAME, ""),
-    )
+    # The backend also finds a subject by its "slug", so fill it in.
+    slug = re.sub(r"\s+", "-", normalize(SUBJECT_NAME))
+
+    try:
+        cursor = conn.execute(
+            "INSERT INTO subjects(name, slug, source_url) VALUES (?, ?, ?)",
+            (SUBJECT_NAME, slug, ""),
+        )
+    except sqlite3.OperationalError:
+        cursor = conn.execute(
+            "INSERT INTO subjects(name, source_url) VALUES (?, ?)",
+            (SUBJECT_NAME, ""),
+        )
     print(f"Subject created: {SUBJECT_NAME} (id {cursor.lastrowid})")
     return cursor.lastrowid
 
