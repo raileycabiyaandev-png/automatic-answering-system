@@ -247,16 +247,30 @@ async function getStudyHelp(payload) {
         );
     }
 
+    const body = {
+        subject: payload.subject,
+        question: payload.question,
+        choices: cleanChoices(payload.choices)
+    };
+
+    // NEW: a picture that belongs to the question (drag onto image).
+    const image = payload.image;
+
+    if (
+        image &&
+        typeof image.data === "string" &&
+        typeof image.mime === "string" &&
+        image.data.length < 6000000
+    ) {
+        body.image = { data: image.data, mime: image.mime };
+    }
+
     return requestJson("/study-help", {
         method: "POST",
         headers: {
             "Content-Type": "application/json"
         },
-        body: JSON.stringify({
-            subject: payload.subject,
-            question: payload.question,
-            choices: cleanChoices(payload.choices)
-        })
+        body: JSON.stringify(body)
     });
 }
 

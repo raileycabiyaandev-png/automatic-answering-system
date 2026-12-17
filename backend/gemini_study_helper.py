@@ -1,4 +1,5 @@
 # backend/gemini_study_helper.py
+import base64
 import json
 import os
 import re
@@ -391,10 +392,16 @@ def get_study_help(
     subject: str,
     question: str,
     choices: list[str] | None = None,
+    image: dict | None = None,
 ) -> dict:
     """Generate a short answer using Gemini's model knowledge."""
 
     client = _get_client()
+
+    # NEW: a question with a picture (drag the tiles onto the picture).
+    # Normal questions never come here.
+    if image:
+        return _answer_with_picture(client, subject, question, image)
 
     clean_choices = _clean_choices(choices)
 
@@ -468,6 +475,48 @@ How to answer:
         raise RuntimeError("Gemini returned an empty answer.")
 
     return _pick_result(question, choices, raw)
+
+
+_MAX_PICTURE_BYTES = 5 * 1024 * 1024
+
+
+def _answer_with_picture(client, subject, question, image):
+    """Show Gemini the picture and the question. Returns its text."""
+    try:
+        picture = base64.b64decode(image.get("data", ""), validate=True)
+    except Exception as exc:
+        raise ValueError("The picture could not be read.") from exc
+
+    if not picture or len(picture) > _MAX_PICTURE_BYTES:
+        raise ValueError("The picture is empty or too big.")
+
+    prompt = f"""
+You are an expert in {subject} answering a university exam question
+that comes with a picture.
+
+Look at the picture very carefully and read every word in it.
+
+{question}
+"""
+
+    response = _generate(
+        client,
+        [
+            types.Part.from_bytes(
+                data=picture,
+                mime_type=image.get("mime") or "image/jpeg",
+            ),
+            prompt,
+        ],
+        max_tokens=200,
+    )
+
+    answer = (response.text or "").strip()
+
+    if not answer:
+        raise RuntimeError("Gemini returned an empty answer.")
+
+    return _open_result(answer)
 
 
 def _answer_open_question(client, subject, question):

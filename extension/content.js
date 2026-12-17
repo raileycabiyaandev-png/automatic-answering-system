@@ -89,6 +89,11 @@ let activeRequests = 0;
 const waitingForSlot = [];
 const resolutions = new Map();
 
+// Pictures (drag onto image): the picture with its boxes drawn on
+// it, and the AI answers for it. Both are made ONCE per picture.
+let pictureCache = new WeakMap();
+let pictureAnswers = new WeakMap();
+
 // AI answers for many questions are collected for a very short
 // moment and sent to Gemini together as ONE request.
 const AI_BATCH_WINDOW_MS = 150;
@@ -333,6 +338,7 @@ function startAssistant(settings) {
     applySkipCount = 0;
 
     answeredElements = new WeakSet();
+    pictureAnswers = new WeakMap();
     lastQuestionKey = "";
     lastDisplayedKey = "";
     doneShown = false;
@@ -899,6 +905,17 @@ async function requestStudyHelp(candidate) {
         "info"
     );
 
+    // A box on a picture: the AI must see the picture.
+    if (candidate.pictureImage) {
+        const result = await pictureBoxResult(candidate);
+
+        if (enabled) {
+            displayStudyHelpResult(candidate, result);
+        }
+
+        return;
+    }
+
     const response = await sendToBackground({
         type: "STUDY_HELP",
         payload: {
@@ -976,7 +993,11 @@ function matchRows(root) {
 // and no radio buttons or checkboxes of its own).
 function isMatchContainer(element) {
     return (
-        matchRows(element).length > 0 &&
+        (
+            matchRows(element).length > 0 ||
+            dragDrops(element).length > 0 ||
+            imageDropzones(element).length > 0
+        ) &&
         realChoiceInputs(element).length === 0
     );
 }
@@ -1068,6 +1089,554 @@ function selectMatchingOption(candidate, answer, result) {
     }
 
     return clean(option.textContent || "") || String(answer);
+}
+
+
+// ============================================================
+// DRAG AND DROP INTO TEXT (Moodle "ddwtos").
+// A sentence with empty boxes, and word tiles under it.
+//
+// Each EMPTY BOX is treated as its own multiple choice question:
+//   question = the sentence (every box shown as _____) and the
+//              number of the box we want
+//   choices  = the word tiles
+// The AI picks one tile for each box. The answer is saved by
+// writing the tile number into the page's hidden answer field,
+// which is what the quiz sends when you press Next.
+// ============================================================
+
+// The empty boxes inside a piece of the page.
+function dragDrops(root) {
+    return Array.from(root.querySelectorAll("span.drop, div.drop")).filter(
+        (drop) =>
+            /\bplace\d+\b/.test(drop.className) &&
+            /\bgroup\d+\b/.test(drop.className)
+    );
+}
+
+
+// The part of the page that holds ONE drag and drop question.
+function dragScope(drop, place, group) {
+    const que = drop.closest(".que");
+
+    if (que) {
+        return que;
+    }
+
+    let node = drop.parentElement;
+
+    while (node && node !== document.documentElement) {
+        if (
+            node.querySelector(
+                `input.placeinput.place${place}.group${group}`
+            )
+        ) {
+            return node;
+        }
+
+        node = node.parentElement;
+    }
+
+    return document;
+}
+
+
+// Build a question out of ONE empty box.
+function buildDragBlankCandidate(drop) {
+    const placeMatch = drop.className.match(/\bplace(\d+)\b/);
+    const groupMatch = drop.className.match(/\bgroup(\d+)\b/);
+
+    if (!placeMatch || !groupMatch) {
+        return null;
+    }
+
+    const place = placeMatch[1];
+    const group = groupMatch[1];
+    const scope = dragScope(drop, place, group);
+
+    // The hidden field that stores the answer of this box.
+    const input = scope.querySelector(
+        `input.placeinput.place${place}.group${group}`
+    );
+
+    if (!input || input.disabled) {
+        return null;
+    }
+
+    // The word tiles of this group (each tile exists twice on the
+    // page, so they are told apart by their number).
+    const tiles = new Map();
+
+    scope.querySelectorAll(`.draghome.group${group}`).forEach((tile) => {
+        const number = (tile.className.match(/\bchoice(\d+)\b/) || [])[1];
+
+        if (!number) {
+            return;
+        }
+
+        const text = clean(tile.textContent || "");
+
+        if (text && !tiles.has(Number(number))) {
+            tiles.set(Number(number), text);
+        }
+    });
+
+    const numbers = Array.from(tiles.keys()).sort((a, b) => a - b);
+
+    if (numbers.length < 2) {
+        return null;
+    }
+
+    // The sentence with every box shown as _____
+    const textBox =
+        drop.closest(".qtext") || scope.querySelector(".qtext");
+
+    if (!textBox) {
+        return null;
+    }
+
+    const copy = textBox.cloneNode(true);
+
+    copy.querySelectorAll(".accesshide, .sr-only, script, style")
+        .forEach((item) => item.remove());
+
+    dragDrops(copy).forEach((item) => item.replaceWith(" _____ "));
+
+    const sentence = clean(copy.textContent || "");
+
+    if (sentence.length < 3) {
+        return null;
+    }
+
+    return {
+        question: `${sentence} [Answer for blank ${place} only]`,
+        choices: numbers.map((number) => tiles.get(number)),
+        choiceNumbers: numbers,
+        element: drop,
+        input,
+        dragBlank: true,
+        dragPlace: place,
+        dragGroup: group,
+        score: 40
+    };
+}
+
+
+// Every empty box of every drag and drop question in a piece of
+// the page.
+function dragCandidates(root) {
+    const found = [];
+
+    for (const drop of dragDrops(root)) {
+        if (
+            drop.closest(`#${OVERLAY_ID}`) ||
+            !isVisible(drop)
+        ) {
+            continue;
+        }
+
+        const candidate = buildDragBlankCandidate(drop);
+
+        if (candidate) {
+            found.push(candidate);
+        }
+    }
+
+    // Boxes on a picture (drag onto image).
+    for (const zone of imageDropzones(root)) {
+        if (
+            zone.closest(`#${OVERLAY_ID}`) ||
+            !isVisible(zone)
+        ) {
+            continue;
+        }
+
+        const candidate = buildImageDropCandidate(zone);
+
+        if (candidate) {
+            found.push(candidate);
+        }
+    }
+
+    return found;
+}
+
+
+// Put the chosen word into the box.
+function placeDragChoice(candidate, answer, result) {
+    const input = candidate.input;
+
+    if (!input || !input.isConnected || input.disabled) {
+        return null;
+    }
+
+    const index = choiceIndexFor(candidate.choices, answer, result);
+
+    if (index === -1 || !candidate.choiceNumbers[index]) {
+        return null;
+    }
+
+    const text = candidate.choices[index];
+
+    input.value = String(candidate.choiceNumbers[index]);
+
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+
+    // Show the word inside the empty box, so you can see it.
+    const drop = candidate.element;
+
+    if (drop && drop.isConnected) {
+        let shown = drop.querySelector(".qaa-filled");
+
+        if (!shown) {
+            shown = document.createElement("span");
+            shown.className = "qaa-filled";
+            drop.insertBefore(shown, drop.firstChild);
+        }
+
+        shown.textContent = text;
+    }
+
+    return text;
+}
+
+
+// ============================================================
+// DRAG TILES ONTO A PICTURE (Moodle "drag onto image")
+//
+// The words that say which tile goes where are INSIDE the
+// picture, so the AI must SEE the picture:
+//   1. The picture is downloaded here (it needs your login).
+//   2. The empty boxes are drawn on it in red with their number.
+//   3. ONE request asks the AI for ALL the boxes of the picture.
+//   4. Each box is filled in with its tile (hidden field + word).
+// ============================================================
+
+// The empty boxes that sit on a picture.
+function imageDropzones(root) {
+    return Array.from(root.querySelectorAll(".dropzone")).filter(
+        (zone) =>
+            /\bplace\d+\b/.test(zone.className) &&
+            /\bgroup\d+\b/.test(zone.className)
+    );
+}
+
+
+function zonePlace(zone) {
+    return Number((zone.className.match(/\bplace(\d+)\b/) || [])[1]);
+}
+
+
+function zoneGroup(zone) {
+    return Number((zone.className.match(/\bgroup(\d+)\b/) || [])[1]);
+}
+
+
+// The word tiles of one group, by their number.
+function pictureTiles(scope, group) {
+    const tiles = new Map();
+
+    scope.querySelectorAll(`.draghome.group${group}`).forEach((tile) => {
+        const number = (tile.className.match(/\bchoice(\d+)\b/) || [])[1];
+
+        if (!number) {
+            return;
+        }
+
+        const text = clean(tile.textContent || "");
+
+        if (text && !tiles.has(Number(number))) {
+            tiles.set(Number(number), text);
+        }
+    });
+
+    return tiles;
+}
+
+
+// Build a question out of ONE empty box on a picture.
+function buildImageDropCandidate(zone) {
+    const place = zonePlace(zone);
+    const group = zoneGroup(zone);
+
+    if (!place || !group) {
+        return null;
+    }
+
+    const scope = dragScope(zone, place, group);
+
+    const input = scope.querySelector(
+        `input.placeinput.place${place}.group${group}`
+    );
+
+    if (!input || input.disabled) {
+        return null;
+    }
+
+    const image = scope.querySelector("img.dropbackground");
+
+    if (!image) {
+        return null;
+    }
+
+    const tiles = pictureTiles(scope, group);
+    const numbers = Array.from(tiles.keys()).sort((a, b) => a - b);
+
+    if (numbers.length < 2) {
+        return null;
+    }
+
+    // The sentence above the picture (without hidden helper text).
+    let intro = "";
+    const textBox = scope.querySelector(".qtext");
+
+    if (textBox) {
+        const copy = textBox.cloneNode(true);
+
+        copy.querySelectorAll(".accesshide, .sr-only, script, style")
+            .forEach((item) => item.remove());
+
+        intro = clean(copy.textContent || "");
+    }
+
+    return {
+        question:
+            (intro || "Place the correct tile in the box.") +
+            ` [Picture question: answer for box ${place} only]`,
+        intro,
+        choices: numbers.map((number) => tiles.get(number)),
+        choiceNumbers: numbers,
+        element: zone,
+        input,
+        dragBlank: true,
+        dragPlace: String(place),
+        dragGroup: String(group),
+        pictureImage: image,
+        pictureScope: scope,
+        score: 40
+    };
+}
+
+
+// The picture with every box of the group drawn on it in red.
+// It is made ONCE per picture.
+function annotatedPicture(candidate) {
+    const image = candidate.pictureImage;
+    let promise = pictureCache.get(image);
+
+    if (!promise) {
+        promise = makeAnnotatedPicture(candidate);
+        pictureCache.set(image, promise);
+
+        // A failed try must not be remembered.
+        promise.catch(() => pictureCache.delete(image));
+    }
+
+    return promise;
+}
+
+
+async function makeAnnotatedPicture(candidate) {
+    const image = candidate.pictureImage;
+    const source = image.currentSrc || image.src;
+
+    if (!source) {
+        throw new Error("The picture has no address.");
+    }
+
+    // Uses the login of the quiz page.
+    const response = await fetch(source, { credentials: "include" });
+
+    if (!response.ok) {
+        throw new Error(
+            `The picture could not be loaded (${response.status}).`
+        );
+    }
+
+    const bitmap = await createImageBitmap(await response.blob());
+
+    const scale = Math.min(
+        1,
+        1600 / Math.max(bitmap.width, bitmap.height)
+    );
+
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+    canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+
+    const context = canvas.getContext("2d");
+    context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+
+    // Where is each box on the picture? Measured on the screen,
+    // so it works however the page scales the picture.
+    const shown = image.getBoundingClientRect();
+
+    if (shown.width > 0 && shown.height > 0) {
+        const group = zoneGroup(candidate.element);
+        const fontSize = Math.max(12, Math.round(canvas.height / 28));
+
+        context.lineWidth = Math.max(2, Math.round(canvas.height / 200));
+        context.font = `bold ${fontSize}px Arial, sans-serif`;
+        context.textBaseline = "top";
+
+        for (const zone of imageDropzones(candidate.pictureScope)) {
+            if (zoneGroup(zone) !== group) {
+                continue;
+            }
+
+            const box = zone.getBoundingClientRect();
+
+            const x = (box.left - shown.left) / shown.width * canvas.width;
+            const y = (box.top - shown.top) / shown.height * canvas.height;
+            const w = box.width / shown.width * canvas.width;
+            const h = box.height / shown.height * canvas.height;
+
+            context.strokeStyle = "#e11d48";
+            context.strokeRect(x, y, w, h);
+
+            const label = String(zonePlace(zone));
+            const badge = fontSize + 6;
+
+            context.fillStyle = "#e11d48";
+            context.fillRect(x, y, badge, fontSize + 4);
+
+            context.fillStyle = "#ffffff";
+            context.fillText(label, x + 4, y + 2);
+        }
+    }
+
+    const dataUrl = canvas.toDataURL("image/jpeg", 0.85);
+
+    return {
+        data: dataUrl.slice(dataUrl.indexOf(",") + 1),
+        mime: "image/jpeg"
+    };
+}
+
+
+// What the AI is told about a picture question.
+function pictureQuestionText(candidate) {
+    const group = zoneGroup(candidate.element);
+
+    const places = imageDropzones(candidate.pictureScope)
+        .filter((zone) => zoneGroup(zone) === group)
+        .map(zonePlace)
+        .sort((a, b) => a - b);
+
+    const tiles = candidate.choices
+        .map((text, index) => `${index + 1}. ${text}`)
+        .join("\n");
+
+    return [
+        "This is a drag and drop question on a picture.",
+        candidate.intro
+            ? `Question: ${candidate.intro.slice(0, 600)}`
+            : "",
+        `The picture has red boxes with these numbers: ${places.join(", ")}.`,
+        "Each red box must get one tile. The tiles are:",
+        tiles,
+        "",
+        "Decide which tile belongs in each red box.",
+        "Reply with ONLY one line for each box, in this form:",
+        "box number: tile number",
+        "Example: 1: 4",
+        "A tile is normally used only once. Do not explain."
+    ].filter((line) => line !== "").join("\n");
+}
+
+
+// One request for ALL the boxes of a picture. Remembered per picture.
+function pictureGroupAnswers(candidate) {
+    const image = candidate.pictureImage;
+    let promise = pictureAnswers.get(image);
+
+    if (!promise) {
+        promise = askPicture(candidate);
+        pictureAnswers.set(image, promise);
+
+        // A failed try must not be remembered.
+        promise.catch(() => pictureAnswers.delete(image));
+    }
+
+    return promise;
+}
+
+
+// "1: 4" lines -> Map(box number -> tile number).
+function parsePictureReply(text, tileCount) {
+    const answers = new Map();
+
+    for (const match of String(text || "").matchAll(
+        /(\d+)\s*(?:[:=)>\-\u2013\u2192]+)\s*(?:tile\s*)?(\d+)/gi
+    )) {
+        const place = Number(match[1]);
+        const tile = Number(match[2]);
+
+        if (tile >= 1 && tile <= tileCount && !answers.has(place)) {
+            answers.set(place, tile);
+        }
+    }
+
+    return answers;
+}
+
+
+async function askPicture(candidate) {
+    const picture = await annotatedPicture(candidate);
+
+    const response = await sendWithRetry({
+        type: "STUDY_HELP",
+        payload: {
+            subject,
+            question: pictureQuestionText(candidate),
+            choices: [],
+            image: picture
+        }
+    });
+
+    if (!validAiResult(response.result)) {
+        throw new Error("Gemini did not return an answer.");
+    }
+
+    const answers = parsePictureReply(
+        response.result.answer,
+        candidate.choices.length
+    );
+
+    if (answers.size === 0) {
+        throw new Error(
+            "The AI answer for the picture could not be read."
+        );
+    }
+
+    return answers;
+}
+
+
+// The result for ONE box, in the form the rest of the code uses.
+async function pictureBoxResult(candidate) {
+    const answers = await pictureGroupAnswers(candidate);
+    const tile = answers.get(Number(candidate.dragPlace));
+
+    if (!tile) {
+        throw new Error(
+            `The AI gave no tile for box ${candidate.dragPlace}.`
+        );
+    }
+
+    const index = tile - 1;
+
+    return {
+        answer: candidate.choices[index],
+        choice_index: index,
+        choice_indexes: [index],
+        source_type: "gemini_model_knowledge",
+        sources: [],
+        disclaimer:
+            "AI-generated answer read from the picture. " +
+            "Check it before you submit."
+    };
 }
 
 
@@ -1295,6 +1864,12 @@ function findBestQuestionCandidate() {
         }
     }
 
+    // Every empty box of a drag and drop question is a candidate.
+    for (const candidate of dragCandidates(document)) {
+        candidate.score += 40;
+        candidates.push(candidate);
+    }
+
     const uniqueCandidates = deduplicateCandidates(candidates);
 
     uniqueCandidates.sort((a, b) => {
@@ -1317,6 +1892,24 @@ function findBestQuestionCandidate() {
 
 
 function buildCandidate(element) {
+    // An empty box of a drag and drop question.
+    if (
+        element.matches &&
+        element.matches("span.drop, div.drop") &&
+        dragDrops(element.parentElement || document).includes(element)
+    ) {
+        return buildDragBlankCandidate(element);
+    }
+
+    // An empty box on a picture.
+    if (
+        element.matches &&
+        element.matches(".dropzone") &&
+        imageDropzones(element.parentElement || document).includes(element)
+    ) {
+        return buildImageDropCandidate(element);
+    }
+
     // A table row with a drop-down is a matching question row.
     if (element.matches && element.matches("tr")) {
         return buildMatchRowCandidate(element);
@@ -1940,6 +2533,9 @@ function findBlocksFromContainers() {
         }
     }
 
+    // Every empty box of a drag and drop question is a block.
+    found.push(...dragCandidates(document));
+
     // Keep the blocks in the same order as on the page.
     found.sort((a, b) => {
         if (a.element === b.element) {
@@ -2129,6 +2725,16 @@ async function withRequestSlot(task) {
 // first, then the text before / after the box. It stops at the
 // first phrase that gives a usable match.
 async function lookupDatabase(candidate) {
+    // The database stores whole sentences, not single boxes, so
+    // empty boxes go straight to the AI.
+    if (candidate.dragBlank) {
+        return {
+            matched: false,
+            confidence: 0,
+            match_type: "skipped_drag_blank"
+        };
+    }
+
     const variants = questionVariants(candidate);
 
     let firstResult = null;
@@ -2224,6 +2830,14 @@ const MULTI_HINT =
     "\n(Select one or more: choose ALL the correct answers.)";
 
 function aiQuestionText(candidate, known = "") {
+    if (candidate.dragBlank) {
+        return (
+            candidate.question +
+            "\n(Fill in the blank: choose the ONE choice that " +
+            `correctly fills blank ${candidate.dragPlace}.)`
+        );
+    }
+
     if (!(candidate.multi && candidate.choices.length > 0)) {
         return candidate.question;
     }
@@ -2310,6 +2924,21 @@ function validAiResult(result) {
 
 // Ask Gemini about ONE question.
 async function askAiSingle(item) {
+    // A box on a picture: the AI must see the picture.
+    if (item.candidate.pictureImage) {
+        try {
+            item.resolve(
+                await withRequestSlot(
+                    () => pictureBoxResult(item.candidate)
+                )
+            );
+        } catch (error) {
+            item.reject(error);
+        }
+
+        return;
+    }
+
     try {
         const response = await withRequestSlot(() =>
             sendWithRetry({
@@ -2335,6 +2964,18 @@ async function askAiSingle(item) {
 
 // Ask Gemini about SEVERAL questions in ONE request.
 async function askAiBatch(items) {
+    // Boxes on a picture are answered on their own (with the picture).
+    const withPicture = items.filter((item) => item.candidate.pictureImage);
+
+    if (withPicture.length > 0) {
+        withPicture.forEach((item) => askAiSingle(item));
+        items = items.filter((item) => !item.candidate.pictureImage);
+
+        if (items.length === 0) {
+            return;
+        }
+    }
+
     if (items.length === 1) {
         askAiSingle(items[0]);
         return;
@@ -2945,6 +3586,11 @@ function autoAnswerCandidate(candidate, answer, result = {}) {
 
 // Select a choice, pick a drop-down option, or type into a text box.
 function performAnswer(candidate, answer, result) {
+    // An empty box of a drag and drop question.
+    if (candidate.dragBlank) {
+        return placeDragChoice(candidate, answer, result);
+    }
+
     // A row of a matching question (drop-down list).
     if (candidate.select) {
         return selectMatchingOption(candidate, answer, result);

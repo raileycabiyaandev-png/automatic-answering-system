@@ -53,10 +53,18 @@ app.add_middleware(
 # GEMINI (AI BACKUP) ROUTES
 # ============================================================
 
+class ImagePayload(BaseModel):
+    """A picture that belongs to the question (base64 text)."""
+    data: str = Field(min_length=100, max_length=7_000_000)
+    mime: str = Field(pattern=r"^image/(png|jpeg|webp)$")
+
+
 class StudyHelpRequest(BaseModel):
     subject: str = Field(min_length=1, max_length=200)
     question: str = Field(min_length=3, max_length=2000)
     choices: list[str] = Field(default_factory=list, max_length=20)
+    # NEW: optional picture. Normal questions do not send one.
+    image: ImagePayload | None = None
 
 
 @app.post("/study-help")
@@ -66,7 +74,15 @@ def study_help(payload: StudyHelpRequest) -> dict[str, Any]:
             subject=payload.subject,
             question=payload.question,
             choices=payload.choices,
+            image=(payload.image.model_dump() if payload.image else None),
         )
+
+    except ValueError as exc:
+        # A bad picture. Trying again will not help.
+        raise HTTPException(
+            status_code=400,
+            detail=str(exc),
+        ) from exc
 
     except RuntimeError as exc:
         raise HTTPException(
